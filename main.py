@@ -6,6 +6,7 @@ import platform
 import re
 import signal
 import shutil
+import subprocess
 import sys
 import tempfile
 import warnings
@@ -19,6 +20,7 @@ from moviepy import (
     ImageClip,
     VideoFileClip,
 )
+import moviepy.video.fx as vfx
 from pydub import AudioSegment
 from pymusiclooper.analysis import find_best_loop_points
 from pymusiclooper.audio import MLAudio
@@ -27,6 +29,8 @@ from rich.console import Console
 console = Console()
 IS_MACOS = platform.system() == "Darwin"
 DEFAULT_FPS = 30
+_WINDOWS_BEST_H264_CODEC: str | None = None
+_WINDOWS_FFMPEG_ENCODERS_TEXT: str | None = None
 
 AUDIO_EXTS = {".mp3", ".wav", ".m4a", ".flac", ".ogg", ".aac"}
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
@@ -105,6 +109,40 @@ def parse_duration_to_ms(value: str) -> int:
 def ensure_ffmpeg() -> None:
     if shutil.which("ffmpeg") is None:
         raise RuntimeError("ffmpeg not found in PATH. Install ffmpeg and re-run.")
+
+
+def _get_ffmpeg_encoders_text() -> str:
+    global _WINDOWS_FFMPEG_ENCODERS_TEXT
+    if _WINDOWS_FFMPEG_ENCODERS_TEXT is not None:
+        return _WINDOWS_FFMPEG_ENCODERS_TEXT
+    try:
+        proc = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-encoders"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            check=False,
+        )
+        _WINDOWS_FFMPEG_ENCODERS_TEXT = proc.stdout or ""
+    except Exception:
+        _WINDOWS_FFMPEG_ENCODERS_TEXT = ""
+    return _WINDOWS_FFMPEG_ENCODERS_TEXT
+
+
+def choose_windows_best_h264_codec() -> str:
+    global _WINDOWS_BEST_H264_CODEC
+    if _WINDOWS_BEST_H264_CODEC is not None:
+        return _WINDOWS_BEST_H264_CODEC
+
+    # Prefer NVENC > AMF > QSV, then fall back to software x264.
+    encoders_text = _get_ffmpeg_encoders_text()
+    for candidate in ("h264_nvenc", "h264_amf", "h264_qsv"):
+        if candidate in encoders_text:
+            _WINDOWS_BEST_H264_CODEC = candidate
+            return _WINDOWS_BEST_H264_CODEC
+
+    _WINDOWS_BEST_H264_CODEC = "libx264"
+    return _WINDOWS_BEST_H264_CODEC
 
 
 def crossfade_ms(a: int, b: int, preferred: int = 2500) -> int:
@@ -263,7 +301,8 @@ def build_visual_clip(media_path: Path, target_seconds: float, render: RenderCon
         src = VideoFileClip(str(media_path)).without_audio()
         if src.duration <= 0:
             raise RuntimeError(f"Invalid video duration for {media_path.name}")
-        looped = src.time_transform(lambda t: t % src.duration).with_duration(target_seconds)
+        # MoviePy v2 uses with_effects instead of fx.
+        looped = src.with_effects([vfx.Loop(duration=target_seconds)])
         if render.fps:
             looped = looped.with_fps(render.fps)
         return apply_render_mode(looped, render)
@@ -291,8 +330,13 @@ def export_media_output(
     visual_clip = build_visual_clip(media_path, target_seconds, render)
     audio_clip = AudioFileClip(str(temp_audio_path)).subclipped(0, target_seconds)
     final_clip = visual_clip.with_audio(audio_clip)
-    codec = "h264_videotoolbox" if IS_MACOS else "libx264"
-    ffmpeg_params = ["-allow_sw", "1"] if IS_MACOS else None
+    if IS_MACOS:
+        codec = "h264_videotoolbox"
+        ffmpeg_params = ["-allow_sw", "1"]
+    else:
+        codec = choose_windows_best_h264_codec()
+        # `libx264` is software; make it faster when we don't have HW encoders.
+        ffmpeg_params = ["-preset", "veryfast"] if codec == "libx264" else None
     output_fps = render.fps or getattr(final_clip, "fps", None) or DEFAULT_FPS
     final_clip.write_videofile(
         str(output_path),
